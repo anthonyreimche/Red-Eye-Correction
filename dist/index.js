@@ -9,8 +9,7 @@
 //     same param bag) — without consuming the app's 8-mask budget.
 //
 // Three coordinated contributions: a GPU processing stage, an interactive
-// canvas overlay (rings + live cursor + click/drag placement), and a panel that
-// mirrors the built-in Heal tool's UX.
+// canvas overlay (rings + live cursor + click/drag placement), and a panel.
 //
 // No bundled dependencies: React, components, and stores come from the
 // SafelightAPI. This file IS the prebuilt ESM bundle (manifest "main").
@@ -19,15 +18,31 @@ const EXT_ID = "redeye";
 const STAGE_ID = "redeye.correct";
 const MAX_SPOTS = 8; // dedicated budget; does NOT touch the app's mask limit
 const TOOL_HINT = "Click an eye, drag to size; drag a ring to move it";
+const DETECT_HINT = "Scan the photo for red eyes and correct them. Raise the detection sensitivity in settings to find fainter ones";
 const SIZE_MIN = 0.2; // correction radius range, % of image height
 const SIZE_MAX = 10;
 const SIZE_RANGE = { size: { min: SIZE_MIN / 100, max: SIZE_MAX / 100 } };
+const clampRadius = (r) => Math.min(SIZE_RANGE.size.max, Math.max(SIZE_RANGE.size.min, r));
+// Purity: how far red leads the brighter of green and blue, as a share of red.
+// A faint pink-red pupil (about 0.35) shares the range of skin and a warm brown
+// iris (0.23 to 0.42), so purity only turns away the palest pink.
+// Warmth: how far green leads blue, as a share of red's lead over the lesser of
+// them (hue / 60°). A red pupil, faint or strong, holds green and blue level
+// (below 0.12); skin and brown or hazel irises lean orange (0.25 and up).
+// Detection and the shader both gate on the two.
+const PURITY_LO = 0.2;
+const PURITY_HI = 0.3;
+const WARMTH_LO = 0.15;
+const WARMTH_HI = 0.22;
+const PURITY_MID = (PURITY_LO + PURITY_HI) / 2;
+const WARMTH_MID = (WARMTH_LO + WARMTH_HI) / 2;
 
 const KGEO = (i) => `${STAGE_ID}.uReGeo${i}`; // vec4 [cx, cy, radius, radius] (image-UV; radius in image-height units, aspect-corrected in the shader)
 const KPAR = (i) => `${STAGE_ID}.uRePar${i}`; // vec4 [feather, desat, darken, enabled] (0..1)
 const KCOUNT = `${STAGE_ID}.uReCount`;
 
-let unregisterStage = null; // set in activate, called from deactivate
+let unregisterStage = null;
+let unregisterStyles = null;
 
 // ---------------------------------------------------------------------------
 // Settings (edited via the ⚙ dialogue in the Extensions panel)
@@ -73,7 +88,8 @@ const SETTINGS_FIELDS = [
 
 // reSpot: inside a feathered disc, neutralize the red channel toward the
 // green/blue average, desaturate, and darken — weighted by how red the pixel
-// actually is, so the white catchlight and surrounding skin survive.
+// is, how purely red and how far from orange, so the white catchlight, skin and
+// a brown iris survive.
 // reApply: 8 unrolled spot applications (no array uniforms in the GLSL path).
 // The stage declares the display's own space, so the host adds no clip of its
 // own; reSpot judges redness on a clipped copy and leaves every pixel's range
@@ -89,11 +105,8 @@ export function buildStage() {
   if (par.w < 0.5) return c;            // disabled slot
   float radius = geo.w;                 // pupil radius, image-height units
   if (radius <= 0.0) return c;          // empty slot
-  // Aspect-correct the x axis with the true decoded-buffer aspect (uImageAspect,
-  // a core uniform) so the disc is a real circle on screen at any orientation —
-  // the same convention the built-in heal/mask tools use. (Baking per-axis radii
-  // from catalogue photo.width/height skewed it into an ellipse on
-  // orientation-divergent decodes, e.g. rotated RAWs.)
+  // Aspect-correct x with the decoded buffer's true aspect (uImageAspect, a core
+  // uniform) so the disc stays round at any orientation.
   vec2 d = vec2((uv.x - geo.x) * uImageAspect, uv.y - geo.y) / radius;
   float dist = length(d);
   if (dist > 1.0) return c;
@@ -108,7 +121,9 @@ export function buildStage() {
   vec3 cd = c;
 #endif
   float redness = cd.r - max(cd.g, cd.b); // >0 only where red dominates
-  float redMask = smoothstep(0.04, 0.18, redness);
+  float purity = redness / max(cd.r, 1e-4);
+  float warmth = max(cd.g - cd.b, 0.0) / max(cd.r - min(cd.g, cd.b), 1e-4);
+  float redMask = smoothstep(0.04, 0.18, redness) * smoothstep(${PURITY_LO.toFixed(2)}, ${PURITY_HI.toFixed(2)}, purity) * (1.0 - smoothstep(${WARMTH_LO.toFixed(2)}, ${WARMTH_HI.toFixed(2)}, warmth));
   float eff = w * redMask;
   if (eff <= 0.0) return c;             // skip catchlight / neutral pixels
   float gray = (c.g + c.b) * 0.5;
@@ -142,6 +157,8 @@ ${calls}  return c;
     glsl: "c = reApply(c, srcUv);",
     helpers,
     uniforms,
+    // All-zero geometry is every slot's empty state, so the stage changes nothing.
+    dormantWhen: Object.fromEntries(Array.from({ length: MAX_SPOTS }, (_, i) => [`uReGeo${i}`, [0, 0, 0, 0]])),
   };
 }
 
@@ -183,9 +200,11 @@ function detectRedEyes(data, w, h, opts) {
   for (let i = 0, p = 0; i < n; i++, p += 4) {
     const r = data[p], g = data[p + 1], b = data[p + 2];
     const mx = g > b ? g : b;
-    // Require red to clearly lead the brighter of g/b: this gates out bright
-    // neutral and orange/yellow pixels that the ratio alone would pass.
-    if (r >= 60 && r - mx >= 18) {
+    const mn = g > b ? b : g;
+    // Take only pixels the shader corrects at least half: red clearly ahead of
+    // g/b and not leaning orange. That turns away bright neutrals, skin and a
+    // brown iris the ratio alone would pass, so a blob can't grow past the pupil.
+    if (r >= 60 && r - mx >= 18 && r - mx >= r * PURITY_MID && Math.max(g - b, 0) <= (r - mn) * WARMTH_MID) {
       const s = (r * r) / (g * g + b * b + 1400);
       if (s > thrLow) {
         score[i] = s;
@@ -325,6 +344,22 @@ function readPixels(bitmap, maxEdge) {
 }
 
 // ---------------------------------------------------------------------------
+// Panel styles
+// ---------------------------------------------------------------------------
+
+// The app's Tailwind build never scans an extension, so the panel's look is
+// plain CSS from the theme tokens. `:where()` keeps every rule at zero
+// specificity so a stylesheet that restyles the panel wins over them.
+const STYLES_ID = "redeye.styles";
+
+function redEyeCss(t) {
+  const tint = (color, percent) => `color-mix(in srgb, ${color} ${percent}%, transparent)`;
+  return `
+:where(.redeye-defaults) { border-radius: 0.25rem; background-color: ${tint(t.surface2, 50)}; padding: 0.375rem; }
+`;
+}
+
+// ---------------------------------------------------------------------------
 // Activation
 // ---------------------------------------------------------------------------
 
@@ -338,9 +373,11 @@ export function activate(api) {
   const S = (key) => api.settings.get(key, DEFAULTS[key]);
   const dev = () => useDevelopStore.getState();
 
-  api.registerSettings({ fields: SETTINGS_FIELDS });
+  api.registerSettings({ title: "Red Eye Correction", fields: SETTINGS_FIELDS });
   api.registerProcessingStage(buildStage());
   unregisterStage = () => api.unregisterProcessingStage?.(STAGE_ID);
+  api.registerStylesheet({ id: STYLES_ID, css: redEyeCss(tokens) });
+  unregisterStyles = () => api.unregisterStylesheet(STYLES_ID);
 
   // The selected correction, shared by the panel and the canvas overlay. Cursor
   // position is kept in overlay-local React state (high-frequency) so the panel
@@ -425,6 +462,26 @@ export function activate(api) {
   }
 
   const commit = () => void dev().commitEdit("Red eye");
+  // One notice at a time, as the status line it replaced: warnings stay up until
+  // dismissed, so repeated clicks at the limit would otherwise stack bars.
+  let notice = null;
+  let atLimit = false;
+  const say = (message, tone) => {
+    notice?.close();
+    notice = api.ui.notify({ message, tone });
+    atLimit = false;
+  };
+  const warnLimit = () => {
+    say(`Limit reached (${MAX_SPOTS} corrections).`, "warning");
+    atLimit = true;
+  };
+  // An undo or a removal frees a slot without passing through say().
+  const dropStaleLimit = (count) => {
+    if (!atLimit || count >= MAX_SPOTS) return;
+    notice?.close();
+    notice = null;
+    atLimit = false;
+  };
   const defaultPar = () => [S("feather") / 100, S("desat") / 100, S("darken") / 100, 1];
 
   // --- detection cache (shared by Auto-detect and click-to-place) ---------
@@ -460,7 +517,7 @@ export function activate(api) {
    *  so both slots carry the same value. */
   function blobToGeo(b) {
     const pad = 1.25; // cover the pupil plus a little of the iris edge
-    const r = (b.radius * pad) / analysis.imgH;
+    const r = clampRadius((b.radius * pad) / analysis.imgH);
     return [b.cx / analysis.imgW, b.cy / analysis.imgH, r, r];
   }
 
@@ -468,7 +525,7 @@ export function activate(api) {
 
   function Overlay() {
     // imageRect + mapping helpers map source-UV <-> screen accounting for
-    // zoom/pan/crop/straighten — the same mapping the built-in Heal overlay uses.
+    // zoom/pan/crop/straighten.
     const { imageRect, toScreen, toImage, radiusToScreen, radiusToImage } = api.develop.useDevelopOverlay();
     const paramBag = useDevelopStore((s) => s.paramBag);
     const selected = useTool((s) => s.selected);
@@ -484,14 +541,16 @@ export function activate(api) {
 
     React.useEffect(() => api.settings.onChange(bump), []); // the ring follows size/feather
 
+    const spots = readSpots(paramBag);
+    React.useEffect(() => dropStaleLimit(spots.length), [spots.length]);
+
     // Mapping helpers are null until the first frame lays out.
     if (!imageRect || !toScreen) return null;
-    const spots = readSpots(paramBag);
 
     const local = (e) => api.develop.framePoint(e.currentTarget, e.clientX, e.clientY);
 
     function hitSpot(lx, ly) {
-      // Topmost first (last drawn). Returns {slot, mode}.
+      // Topmost (last drawn) first.
       for (let i = spots.length - 1; i >= 0; i--) {
         const sp = spots[i];
         const c = toScreen(sp.cx, sp.cy);
@@ -516,9 +575,8 @@ export function activate(api) {
         drag.current = { slot: hit.slot, mode: hit.mode, downUV: toImage(l.x, l.y), cx0: sp.cx, cy0: sp.cy };
         return;
       }
-      // Create on empty space.
       const slot = nextFreeSlot(dev().paramBag);
-      if (slot < 0) return; // full
+      if (slot < 0) { warnLimit(); return; }
       const uv = toImage(l.x, l.y);
       let geo;
       const near = findBlobNear(uv.x, uv.y);
@@ -561,8 +619,7 @@ export function activate(api) {
       } else {
         const c = toScreen(sp.cx, sp.cy);
         const rscreen = Math.max(4, Math.hypot(l.x - c.x, l.y - c.y));
-        let r = radiusToImage(rscreen);
-        r = Math.min(0.25, Math.max(0.003, r)); // clamp to sane pupil sizes
+        const r = clampRadius(radiusToImage(rscreen));
         applySpot(d.slot, [sp.cx, sp.cy, r, r], null, true);
       }
     }
@@ -575,7 +632,6 @@ export function activate(api) {
       commit();
     }
 
-    // --- render -----------------------------------------------------------
     const els = [];
     for (const sp of spots) {
       const c = toScreen(sp.cx, sp.cy);
@@ -596,7 +652,6 @@ export function activate(api) {
     return h("div", {
       style: {
         position: "absolute", inset: 0,
-        pointerEvents: "auto",
         cursor: api.cursors.resolve("crosshair"),
       },
       onPointerDown, onPointerMove, onPointerUp: endDrag, onPointerCancel: endDrag,
@@ -640,25 +695,24 @@ export function activate(api) {
     const active = api.develop.useCanvasToolHeld();
     const selected = useTool((s) => s.selected);
     const [busy, setBusy] = React.useState(false);
-    const [status, setStatus] = React.useState("");
     const [, bump] = React.useReducer((n) => n + 1, 0);
     React.useEffect(() => api.settings.onChange(bump), []); // live ⚙ edits
 
-    const { Button, Row } = api.ui;
+    const { Button, Row, Section, Stack, Text, List, ListRow } = api.ui;
 
     const spots = readSpots(paramBag);
+    React.useEffect(() => dropStaleLimit(spots.length), [spots.length]);
     const sel = active && selected != null ? spots.find((s) => s.slot === selected) || null : null;
 
     const detect = async () => {
       setBusy(true);
-      setStatus("Scanning…");
       try {
         const a = await ensureAnalysis();
-        if (!a) { setStatus("Open a photo in Develop first."); return; }
+        if (!a) { say("Open a photo in Develop first.", "warning"); return; }
         const bag = dev().paramBag;
         const existing = readSpots(bag);
         const cap = Math.min(S("maxDetections"), MAX_SPOTS - existing.length);
-        if (cap <= 0) { setStatus(`Limit reached (${MAX_SPOTS} corrections).`); return; }
+        if (cap <= 0) { warnLimit(); return; }
         let added = 0;
         const placed = existing.map((s) => ({ cx: s.cx, cy: s.cy, rx: s.rx }));
         for (const b of a.blobs) {
@@ -671,29 +725,33 @@ export function activate(api) {
           placed.push({ cx: geo[0], cy: geo[1], rx: geo[2] });
           added++;
         }
-        if (added === 0) { setStatus("No new red eyes found. Raise sensitivity in ⚙, or click an eye."); return; }
+        if (added === 0) { say("No new red eyes found.", "info"); return; }
         if (S("autoCommit")) commit();
         setActive(true);
-        setStatus(`Corrected ${added} red eye${added === 1 ? "" : "s"}.`);
+        say(`Corrected ${added} red eye${added === 1 ? "" : "s"}.`, "success");
       } catch (err) {
-        setStatus(`Detection failed: ${err?.message ?? err}`);
+        say(`Detection failed: ${err?.message ?? err}`, "error");
       } finally {
         setBusy(false);
       }
     };
 
     // Slider helpers: edit the selected spot, or the new-spot defaults (settings).
-    const sizeVal = sel ? +(sel.ry * 100).toFixed(2) : S("size");
+    const sizeVal = Math.round((sel ? sel.ry * 100 : S("size")) * 10) / 10;
     const darkenVal = sel ? Math.round(sel.darken * 100) : S("darken");
     const desatVal = sel ? Math.round(sel.desat * 100) : S("desat");
     const featherVal = sel ? Math.round(sel.feather * 100) : S("feather");
 
-    const setSize = (v) => {
+    // Core's Slider lets a typed value pass the track, so each setter holds it
+    // to the slider's range.
+    const setSize = (typed) => {
+      const v = Math.min(SIZE_MAX, Math.max(SIZE_MIN, typed));
       if (!sel) { api.settings.set("size", v); return; }
-      const r = v / 100;
+      const r = clampRadius(v / 100);
       applySpot(sel.slot, [sel.cx, sel.cy, r, r], null, false);
     };
-    const setPar = (key, v) => {
+    const setPar = (key, typed) => {
+      const v = Math.min(100, Math.max(0, typed));
       if (!sel) { api.settings.set(key === "feather" ? "feather" : key === "darken" ? "darken" : "desat", v); return; }
       const par = [sel.feather, sel.desat, sel.darken, sel.enabled ? 1 : 0];
       if (key === "feather") par[0] = v / 100;
@@ -702,68 +760,56 @@ export function activate(api) {
       applySpot(sel.slot, null, par, false);
     };
 
-    const editor = h("div", { className: "space-y-0.5 rounded bg-surface-2/50 p-1.5", key: "editor" },
+    const editor = h("div", { className: "redeye-defaults", key: "editor" }, h(Section, { title: sel ? "Editing correction" : "New correction defaults" }, h(Stack, { gap: 2 },
       h(Slider, { label: "Size", value: sizeVal, min: SIZE_MIN, max: SIZE_MAX, step: 0.1, defaultValue: DEFAULTS.size, onChange: setSize, onCommit: () => sel && commit() }),
       h(Slider, { label: "Darken", value: darkenVal, min: 0, max: 100, step: 1, defaultValue: DEFAULTS.darken, onChange: (v) => setPar("darken", v), onCommit: () => sel && commit() }),
       h(Slider, { label: "Desaturate", value: desatVal, min: 0, max: 100, step: 1, defaultValue: DEFAULTS.desat, onChange: (v) => setPar("desat", v), onCommit: () => sel && commit() }),
       h(Slider, { label: "Feather", value: featherVal, min: 0, max: 100, step: 1, defaultValue: DEFAULTS.feather, onChange: (v) => setPar("feather", v), onCommit: () => sel && commit() }),
-    );
+    )));
 
     return h(Panel, { title: "Red Eye" },
-      h("div", { className: "space-y-2" },
-        h(Row, { gap: 4, align: "center" },
-          h(Button, {
-            variant: "primary",
-            active,
-            full: true,
-            disabled: !photoId,
-            title: TOOL_HINT,
-            onClick: () => setActive(!active),
-          }, active ? "Done" : "Correct"),
-          h(Button, {
-            variant: "secondary",
-            full: true,
-            disabled: busy || !photoId,
-            title: "Scan the photo for red eyes and correct them",
-            onClick: detect,
-          }, busy ? "Scanning…" : "Auto-detect"),
-        ),
-        status && h("div", { className: "text-[10px] text-text-muted" }, status),
-        spots.length >= MAX_SPOTS && h("div", { className: "text-[10px] text-label-red" },
-          `Correction limit (${MAX_SPOTS}) reached.`),
-        spots.length > 0 && h("div", { className: "space-y-0.5" },
-          spots.map((s, i) =>
-            h("div", {
-              key: s.slot,
-              onClick: () => { useTool.getState().select(s.slot); setActive(true); },
-              className: "group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-[11px] " +
-                (s.slot === selected ? "bg-accent/20 text-text-primary" : "text-text-secondary hover:bg-surface-2"),
-            },
-              h(Button, {
-                variant: "ghost",
-                size: "sm",
-                title: s.enabled ? "Hide" : "Show",
-                onClick: (e) => {
-                  e.stopPropagation();
-                  applySpot(s.slot, null, [s.feather, s.desat, s.darken, s.enabled ? 0 : 1], false);
-                  commit();
-                },
-              }, s.enabled ? "◉" : "○"),
-              h("span", { className: "flex-1 truncate" }, `Eye ${i + 1}`),
-              h(Button, {
-                variant: "ghost",
-                size: "sm",
-                title: "Remove",
-                className: "opacity-0 group-hover:opacity-100",
-                onClick: (e) => {
-                  e.stopPropagation();
-                  removeSpot(s.slot);
-                  if (selected === s.slot) useTool.getState().select(null);
-                  commit();
-                },
-              }, "×"),
-            ),
+      h(Stack, { gap: 8 },
+        h(Row, { gap: 4, align: "center", justify: "space-between" },
+          h(Row, { gap: 4, align: "center" },
+            h(Button, {
+              variant: active ? "primary" : "secondary",
+              size: "sm",
+              active,
+              disabled: !photoId,
+              title: TOOL_HINT,
+              onClick: () => setActive(!active),
+            }, active ? "Done" : "Correct"),
+            h(Button, {
+              variant: "secondary",
+              size: "sm",
+              disabled: busy || !photoId,
+              title: DETECT_HINT,
+              onClick: detect,
+            }, busy ? "Scanning…" : "Auto-detect"),
           ),
+          h(Text, { tone: "muted", size: "xs", title: `At most ${MAX_SPOTS} corrections` }, `${spots.length}/${MAX_SPOTS} corrections`),
+        ),
+        spots.length > 0 && h(List, { ariaLabel: "Corrections" },
+          spots.map((s, i) => {
+            const name = `Eye ${i + 1}`;
+            return h(ListRow, {
+              key: s.slot,
+              label: name,
+              selected: s.slot === selected,
+              visible: s.enabled,
+              onToggleVisible: () => {
+                applySpot(s.slot, null, [s.feather, s.desat, s.darken, s.enabled ? 0 : 1], false);
+                commit();
+              },
+              onClick: () => { useTool.getState().select(s.slot); setActive(true); },
+              onRemove: () => {
+                removeSpot(s.slot);
+                if (selected === s.slot) useTool.getState().select(null);
+                commit();
+              },
+              removeLabel: `Remove ${name}`,
+            });
+          }),
         ),
         editor,
       ),
@@ -783,4 +829,6 @@ export function deactivate() {
   // disabling the extension stops contributing to the render pipeline.
   try { unregisterStage?.(); } catch { /* host may have already swept it */ }
   unregisterStage = null;
+  try { unregisterStyles?.(); } catch { /* host may have already swept it */ }
+  unregisterStyles = null;
 }

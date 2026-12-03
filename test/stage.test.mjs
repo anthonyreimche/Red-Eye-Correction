@@ -53,7 +53,7 @@ test("clips the pixel in place on process version 1, as before the range fix", (
   const before = forVersion(helpers, 2).replace(
     /  vec3 cd = clamp\(c, 0\.0, 1\.0\);[^\n]*\n  float redness = cd\.r - max\(cd\.g, cd\.b\);/,
     "  c = clamp(c, 0.0, 1.0);\n  float redness = c.r - max(c.g, c.b);",
-  );
+  ).replaceAll("cd.", "c.");
   const squash = (s) => s.replace(/\/\/.*$/gm, "").replace(/\s+/g, " ").trim();
   const asBefore = v1.replace(/^\s*vec3 cd = c;\n/m, "").replace(/\bcd\b/g, "c");
   assert.notEqual(squash(before), squash(forVersion(helpers, 2)));
@@ -69,7 +69,62 @@ test("gives version 3 the version 2 path, one directive per line", () => {
   }
 });
 
-test("needs Safelight 3.2.7, the first with the official brush and framePoint", () => {
+test("needs Safelight 3.2.9, the first with the kit's list rows", () => {
   const manifest = JSON.parse(readFileSync(new URL("../safelight.json", import.meta.url), "utf8"));
-  assert.equal(manifest.minAppVersion, "3.2.7");
+  assert.equal(manifest.minAppVersion, "3.2.9");
+});
+
+test("goes dormant while every correction slot's geometry is empty", () => {
+  const stage = buildStage();
+  const keys = Array.from({ length: 8 }, (_, i) => `uReGeo${i}`);
+  assert.deepEqual(Object.keys(stage.dormantWhen).sort(), [...keys].sort());
+  for (const k of keys) assert.deepEqual(stage.dormantWhen[k], [0, 0, 0, 0]);
+  const declared = new Map(stage.uniforms.map((u) => [u.key, u.default]));
+  for (const [k, v] of Object.entries(stage.dormantWhen)) assert.deepEqual(declared.get(k), v, `${k} is declared with that default`);
+});
+
+// The weight reSpot gives a pixel's correction, run in JS from the shader's own
+// lines between the clipped copy and redMask, for an 8-bit RGB triple.
+function redMaskOf(rgb) {
+  const helpers = forVersion(buildStage().helpers, 2);
+  const start = helpers.indexOf("  float redness");
+  const end = helpers.indexOf("\n", helpers.indexOf("  float redMask"));
+  const body = helpers
+    .slice(start, end)
+    .replace(/\/\/.*$/gm, "")
+    .replace(/\bfloat\b/g, "const")
+    .replace(/\bcd\.([rgb])\b/g, (_, ch) => `cd[${"rgb".indexOf(ch)}]`);
+  const smoothstep = (a, b, x) => {
+    const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+  };
+  const run = new Function("cd", "smoothstep", "max", "min", "clamp", `${body}\nreturn redMask;`);
+  return run(rgb.map((v) => v / 255), smoothstep, Math.max, Math.min, (x, a, b) => Math.min(b, Math.max(a, x)));
+}
+
+test("leaves skin and a brown iris inside a disc alone", () => {
+  for (const rgb of [[214, 164, 132], [180, 120, 90], [225, 150, 125], [95, 70, 50], [120, 80, 60], [125, 73, 46]]) {
+    assert.equal(redMaskOf(rgb), 0, `${rgb} is left alone`);
+  }
+});
+
+test("still corrects a red pupil fully", () => {
+  for (const rgb of [[200, 40, 40], [160, 30, 35], [190, 70, 60], [120, 30, 30]]) {
+    assert.equal(redMaskOf(rgb), 1, `${rgb} is corrected`);
+  }
+});
+
+// A faint red eye is pink-red, its red barely ahead of green and blue, so its
+// purity (0.35 to 0.48) overlaps a warm iris's. What sets it apart is hue: its
+// green and blue sit level, where a brown iris or skin leans to orange.
+test("corrects a faint pink-red pupil fully, its rim included", () => {
+  for (const rgb of [[200, 120, 110], [200, 104, 95], [210, 80, 72], [170, 100, 95], [203, 132, 123], [203, 118, 109]]) {
+    assert.equal(redMaskOf(rgb), 1, `${rgb} is corrected`);
+  }
+});
+
+test("leaves warm brown and hazel irises alone", () => {
+  for (const rgb of [[140, 90, 50], [150, 95, 70], [110, 70, 55], [160, 110, 80]]) {
+    assert.equal(redMaskOf(rgb), 0, `${rgb} is left alone`);
+  }
 });

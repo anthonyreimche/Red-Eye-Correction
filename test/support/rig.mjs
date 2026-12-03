@@ -1,6 +1,6 @@
 // A fake host for the extension: a React stand-in whose hooks keep their state
 // across renders, the stores and the official canvas-tool seams it uses.
-import { activate } from "../../dist/index.js";
+import { activate, deactivate } from "../../dist/index.js";
 
 let current = null;
 
@@ -114,7 +114,39 @@ function stepBrush(action, brush, range) {
 /** Interface scale the fake framePoint undoes, so a test can tell it was used. */
 export const UI_SCALE = 1.25;
 
-export const tokens = { white: "var(--color-white)", labelRed: "var(--color-label-red)" };
+export const tokens = {
+  white: "var(--color-white)",
+  labelRed: "var(--color-label-red)",
+  surface2: "var(--color-surface-2)",
+  accent: "var(--color-accent)",
+  textPrimary: "var(--color-text-primary)",
+  textSecondary: "var(--color-text-secondary)",
+  textMuted: "var(--color-text-muted)",
+};
+
+export function Stack() {
+  return null;
+}
+
+export function List() {
+  return null;
+}
+
+export function Text() {
+  return null;
+}
+
+export function ListRow() {
+  return null;
+}
+
+export function Row() {
+  return null;
+}
+
+export function Section() {
+  return null;
+}
 
 export function BrushCursor() {
   return null;
@@ -137,7 +169,7 @@ export const pointer = (el, clientX, clientY) => ({
   stopPropagation() {},
 });
 
-export function rig({ settings = {}, paramBag = {} } = {}) {
+export function rig({ settings = {}, paramBag = {}, photos = [] } = {}) {
   const windowListeners = [];
   globalThis.window = { addEventListener: (type) => windowListeners.push(type), removeEventListener() {} };
   globalThis.requestAnimationFrame = (fn) => (fn(), 1);
@@ -156,13 +188,17 @@ export function rig({ settings = {}, paramBag = {} } = {}) {
   const canvas = { held: null };
   const slots = [];
   const panels = [];
+  const stylesheets = new Map();
+  const notices = [];
+  const shown = new Set();
+  const settingsSections = [];
 
   const Button = () => null;
   const api = {
     react: React,
     stores: {
       useDevelopStore: develop,
-      useCatalogStore: store({ photos: [] }),
+      useCatalogStore: store({ photos }),
       create: (init) => {
         const hook = store(undefined);
         const set = (patch) => hook.setState(patch);
@@ -180,12 +216,28 @@ export function rig({ settings = {}, paramBag = {} } = {}) {
       },
       onChange: (l) => (settingsListeners.add(l), () => settingsListeners.delete(l)),
     },
-    registerSettings() {},
+    registerSettings: (c) => settingsSections.push(c),
     registerProcessingStage() {},
     registerPanel: (c) => panels.push(c),
     registerSlot: (c) => slots.push(c),
+    registerStylesheet: (c) => stylesheets.set(c.id, c.css),
+    unregisterStylesheet: (id) => stylesheets.delete(id),
     cursors: { resolve: (token) => `cursor:${token}` },
-    ui: { Button, Row: () => null, tokens },
+    ui: {
+      Button,
+      Row,
+      Section,
+      Stack,
+      Text,
+      List,
+      ListRow,
+      tokens,
+      notify: (notice) => {
+        notices.push(notice);
+        shown.add(notice);
+        return { update() {}, close: () => shown.delete(notice) };
+      },
+    },
     develop: {
       useDevelopOverlay: () => ({
         rect: { x: 0, y: 0, w: 1000, h: 1000 },
@@ -215,6 +267,11 @@ export function rig({ settings = {}, paramBag = {} } = {}) {
     commits,
     setSettings,
     windowListeners,
+    stylesheets,
+    notices,
+    shown,
+    settingsSections,
+    deactivate,
     panel: () => mount(panels[0].component),
   };
 }

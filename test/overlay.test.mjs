@@ -20,11 +20,22 @@ test("adds no key or blur listener of its own", () => {
   assert.deepEqual(overlay().windowListeners, []);
 });
 
-test("takes the pointer, under the app's crosshair cursor", () => {
+// Core turns the tool overlay's wrapper click-through while Ctrl or Space is
+// held so the drag pans; a pointer-events value of the overlay's own would win
+// over the wrapper's and place a correction instead.
+test("leaves pointer-events to the app's wrapper, under the app's crosshair cursor", () => {
   const { render } = overlay();
   const root = render();
-  assert.equal(root.props.style.pointerEvents, "auto");
+  assert.equal("pointerEvents" in root.props.style, false);
   assert.equal(root.props.style.cursor, "cursor:crosshair");
+});
+
+test("a drag holds a new correction's radius to the Size slider's 10 % top", () => {
+  const { render, el, develop } = overlay();
+  render().props.onPointerDown(pointer(el, ...page(500, 500)));
+  render().props.onPointerMove(pointer(el, ...page(900, 500)));
+  render().props.onPointerUp(pointer(el, ...page(900, 500)));
+  assert.deepEqual(develop.getState().paramBag["redeye.correct.uReGeo0"], [0.5, 0.5, 0.1, 0.1]);
 });
 
 test("draws the official brush ring at the pointer, at the size and feather a new correction takes", () => {
