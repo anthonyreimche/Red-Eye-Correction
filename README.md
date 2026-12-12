@@ -47,9 +47,14 @@ The photo is decoded (RAW falls back to the cached thumbnail), downscaled to the
 
 Settings apply live — no reload.
 
+## Languages
+
+From 2.3.0, on Safelight 3.2.11 or newer, the panel, its notices and the extension settings follow Safelight's language: English, French, German, Simplified Chinese and Traditional Chinese. The translations are in `locales/`, keyed by the English text. Undo's step name stays in English, because it is saved with the edit.
+
 ## Repo layout
 
 - `safelight.json` — manifest
+- `locales/` — the translations, keyed by the English text
 - `dist/index.js` — the ESM bundle (hand-written, dependency-free; React, components, and stores come from the `SafelightAPI`, so there is no build step). It contributes a GPU processing stage, a `develop-canvas-overlay` slot, and a panel.
 
 Tag the repo with the `safelight-extension` topic to appear in the in-app browser.

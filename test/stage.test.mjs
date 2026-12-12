@@ -69,9 +69,9 @@ test("gives version 3 the version 2 path, one directive per line", () => {
   }
 });
 
-test("needs Safelight 3.2.9, the first with the kit's list rows", () => {
+test("needs Safelight 3.2.11, the first that reads its translations (and has the kit's list rows, from 3.2.9)", () => {
   const manifest = JSON.parse(readFileSync(new URL("../safelight.json", import.meta.url), "utf8"));
-  assert.equal(manifest.minAppVersion, "3.2.9");
+  assert.equal(manifest.minAppVersion, "3.2.11");
 });
 
 test("goes dormant while every correction slot's geometry is empty", () => {

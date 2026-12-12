@@ -472,7 +472,7 @@ export function activate(api) {
     atLimit = false;
   };
   const warnLimit = () => {
-    say(`Limit reached (${MAX_SPOTS} corrections).`, "warning");
+    say(api.i18n.t("Limit reached ({count} corrections).", { count: MAX_SPOTS }), "warning");
     atLimit = true;
   };
   // An undo or a removal frees a slot without passing through say().
@@ -699,6 +699,7 @@ export function activate(api) {
     React.useEffect(() => api.settings.onChange(bump), []); // live ⚙ edits
 
     const { Button, Row, Section, Stack, Text, List, ListRow } = api.ui;
+    const t = api.i18n.useT();
 
     const spots = readSpots(paramBag);
     React.useEffect(() => dropStaleLimit(spots.length), [spots.length]);
@@ -708,7 +709,7 @@ export function activate(api) {
       setBusy(true);
       try {
         const a = await ensureAnalysis();
-        if (!a) { say("Open a photo in Develop first.", "warning"); return; }
+        if (!a) { say(api.i18n.t("Open a photo in Develop first."), "warning"); return; }
         const bag = dev().paramBag;
         const existing = readSpots(bag);
         const cap = Math.min(S("maxDetections"), MAX_SPOTS - existing.length);
@@ -725,12 +726,12 @@ export function activate(api) {
           placed.push({ cx: geo[0], cy: geo[1], rx: geo[2] });
           added++;
         }
-        if (added === 0) { say("No new red eyes found.", "info"); return; }
+        if (added === 0) { say(api.i18n.t("No new red eyes found."), "info"); return; }
         if (S("autoCommit")) commit();
         setActive(true);
-        say(`Corrected ${added} red eye${added === 1 ? "" : "s"}.`, "success");
+        say(api.i18n.t("Corrected {count} red eyes.", { count: added }), "success");
       } catch (err) {
-        say(`Detection failed: ${err?.message ?? err}`, "error");
+        say(api.i18n.t("Detection failed: {error}", { error: String(err?.message ?? err) }), "error");
       } finally {
         setBusy(false);
       }
@@ -760,14 +761,15 @@ export function activate(api) {
       applySpot(sel.slot, null, par, false);
     };
 
-    const editor = h("div", { className: "redeye-defaults", key: "editor" }, h(Section, { title: sel ? "Editing correction" : "New correction defaults" }, h(Stack, { gap: 2 },
-      h(Slider, { label: "Size", value: sizeVal, min: SIZE_MIN, max: SIZE_MAX, step: 0.1, defaultValue: DEFAULTS.size, onChange: setSize, onCommit: () => sel && commit() }),
-      h(Slider, { label: "Darken", value: darkenVal, min: 0, max: 100, step: 1, defaultValue: DEFAULTS.darken, onChange: (v) => setPar("darken", v), onCommit: () => sel && commit() }),
-      h(Slider, { label: "Desaturate", value: desatVal, min: 0, max: 100, step: 1, defaultValue: DEFAULTS.desat, onChange: (v) => setPar("desat", v), onCommit: () => sel && commit() }),
-      h(Slider, { label: "Feather", value: featherVal, min: 0, max: 100, step: 1, defaultValue: DEFAULTS.feather, onChange: (v) => setPar("feather", v), onCommit: () => sel && commit() }),
+    const editor = h("div", { className: "redeye-defaults", key: "editor" }, h(Section, { title: sel ? t("Editing correction") : t("New correction defaults") }, h(Stack, { gap: 2 },
+      h(Slider, { label: t("Size"), value: sizeVal, min: SIZE_MIN, max: SIZE_MAX, step: 0.1, defaultValue: DEFAULTS.size, onChange: setSize, onCommit: () => sel && commit() }),
+      h(Slider, { label: t("Darken"), value: darkenVal, min: 0, max: 100, step: 1, defaultValue: DEFAULTS.darken, onChange: (v) => setPar("darken", v), onCommit: () => sel && commit() }),
+      h(Slider, { label: t("Desaturate"), value: desatVal, min: 0, max: 100, step: 1, defaultValue: DEFAULTS.desat, onChange: (v) => setPar("desat", v), onCommit: () => sel && commit() }),
+      h(Slider, { label: t("Feather"), value: featherVal, min: 0, max: 100, step: 1, defaultValue: DEFAULTS.feather, onChange: (v) => setPar("feather", v), onCommit: () => sel && commit() }),
     )));
 
-    return h(Panel, { title: "Red Eye" },
+    // Core keeps the panel's open state under its id, the English title.
+    return h(Panel, { id: "Red Eye", title: t("Red Eye") },
       h(Stack, { gap: 8 },
         h(Row, { gap: 4, align: "center", justify: "space-between" },
           h(Row, { gap: 4, align: "center" },
@@ -776,22 +778,23 @@ export function activate(api) {
               size: "sm",
               active,
               disabled: !photoId,
-              title: TOOL_HINT,
+              title: t(TOOL_HINT),
               onClick: () => setActive(!active),
-            }, active ? "Done" : "Correct"),
+            }, active ? t("Done") : t("Correct")),
             h(Button, {
               variant: "secondary",
               size: "sm",
               disabled: busy || !photoId,
-              title: DETECT_HINT,
+              title: t(DETECT_HINT),
               onClick: detect,
-            }, busy ? "Scanning…" : "Auto-detect"),
+            }, busy ? t("Scanning…") : t("Auto-detect")),
           ),
-          h(Text, { tone: "muted", size: "xs", title: `At most ${MAX_SPOTS} corrections` }, `${spots.length}/${MAX_SPOTS} corrections`),
+          h(Text, { tone: "muted", size: "xs", title: t("At most {count} corrections", { count: MAX_SPOTS }) },
+            t("{used}/{count} corrections", { used: spots.length, count: MAX_SPOTS })),
         ),
-        spots.length > 0 && h(List, { ariaLabel: "Corrections" },
+        spots.length > 0 && h(List, { ariaLabel: t("Corrections") },
           spots.map((s, i) => {
-            const name = `Eye ${i + 1}`;
+            const name = t("Eye {number}", { number: i + 1 });
             return h(ListRow, {
               key: s.slot,
               label: name,
@@ -807,7 +810,7 @@ export function activate(api) {
                 if (selected === s.slot) useTool.getState().select(null);
                 commit();
               },
-              removeLabel: `Remove ${name}`,
+              removeLabel: t("Remove Eye {number}", { number: i + 1 }),
             });
           }),
         ),

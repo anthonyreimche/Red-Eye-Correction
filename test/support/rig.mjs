@@ -1,6 +1,21 @@
 // A fake host for the extension: a React stand-in whose hooks keep their state
 // across renders, the stores and the official canvas-tool seams it uses.
+import { readFileSync } from "node:fs";
 import { activate, deactivate } from "../../dist/index.js";
+
+const english = JSON.parse(readFileSync(new URL("../../locales/en.json", import.meta.url), "utf8"));
+
+/** Fills `{name}` placeholders and picks a plural form the way core does. */
+function format(message, values, language) {
+  const count = values?.count;
+  const text =
+    typeof message === "string"
+      ? message
+      : typeof count === "number"
+        ? (message[`=${count}`] ?? message[new Intl.PluralRules(language).select(count)] ?? message.other)
+        : message.other;
+  return text.replace(/\{(\w+)\}/g, (token, name) => (values?.[name] === undefined ? token : String(values[name])));
+}
 
 let current = null;
 
@@ -169,7 +184,15 @@ export const pointer = (el, clientX, clientY) => ({
   stopPropagation() {},
 });
 
-export function rig({ settings = {}, paramBag = {}, photos = [] } = {}) {
+/** `language` and `messages` (its locale file) are what api.i18n answers in; a
+ *  key the file lacks falls back to en.json, then to the key. `asked` records
+ *  every key the extension asked for. */
+export function rig({ settings = {}, paramBag = {}, photos = [], language = "en", messages = {} } = {}) {
+  const asked = new Set();
+  const t = (key, values) => {
+    asked.add(key);
+    return format(messages[key] ?? english[key] ?? key, values, language);
+  };
   const windowListeners = [];
   globalThis.window = { addEventListener: (type) => windowListeners.push(type), removeEventListener() {} };
   globalThis.requestAnimationFrame = (fn) => (fn(), 1);
@@ -217,6 +240,7 @@ export function rig({ settings = {}, paramBag = {}, photos = [] } = {}) {
       onChange: (l) => (settingsListeners.add(l), () => settingsListeners.delete(l)),
     },
     registerSettings: (c) => settingsSections.push(c),
+    i18n: { t, useT: () => t, language: () => language, useLanguage: () => language, onChange: () => () => {} },
     registerProcessingStage() {},
     registerPanel: (c) => panels.push(c),
     registerSlot: (c) => slots.push(c),
@@ -271,6 +295,8 @@ export function rig({ settings = {}, paramBag = {}, photos = [] } = {}) {
     notices,
     shown,
     settingsSections,
+    panels,
+    asked,
     deactivate,
     panel: () => mount(panels[0].component),
   };
